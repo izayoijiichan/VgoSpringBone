@@ -1,6 +1,6 @@
 ﻿// ----------------------------------------------------------------------
 // @Namespace : VgoSpringBone
-// @Struct     : SpringBoneInternalCollider
+// @Struct    : SpringBoneInternalCollider
 // ----------------------------------------------------------------------
 namespace VgoSpringBone
 {

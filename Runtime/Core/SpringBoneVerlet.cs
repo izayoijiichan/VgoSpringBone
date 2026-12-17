@@ -93,12 +93,94 @@ namespace VgoSpringBone
             nextTailPosition = headTransform.position + (nextTailPosition - headTransform.position).normalized * boneLength;
 
             // 衝突判定
-            isHit = DetectCollision(ref nextTailPosition);
+            bool sweptHit = DetectSweptCollision(ref nextTailPosition);
+            isHit = DetectCollision(ref nextTailPosition) || sweptHit;
 
             Quaternion aimVector = parentRotation * headTransform.localRotation;
             Quaternion aimRotation = Quaternion.FromToRotation(aimVector * boneAxis, nextTailPosition - headTransform.position);
 
             headTransformRotation = aimRotation * headTransform.rotation;
+        }
+
+        private bool DetectSweptCollision(ref Vector3 tailPosition)
+        {
+            if (boneLength <= 0.0f)
+            {
+                return false;
+            }
+
+            Vector3 start = currentTailPosition - headTransform.position;
+            Vector3 end = tailPosition - headTransform.position;
+            if (start.sqrMagnitude < 1e-10f || end.sqrMagnitude < 1e-10f)
+            {
+                return false;
+            }
+
+            start.Normalize();
+            end.Normalize();
+            float dot = Mathf.Clamp(Vector3.Dot(start, end), -1.0f, 1.0f);
+            float angle = Mathf.Acos(dot);
+            Vector3 tangent = end - start * dot;
+            if (angle < 1e-6f)
+            {
+                return false;
+            }
+            if (tangent.sqrMagnitude < 1e-10f)
+            {
+                tangent = Vector3.Cross(start, Mathf.Abs(start.x) < 0.9f ? Vector3.right : Vector3.up);
+            }
+            tangent.Normalize();
+
+            float firstAngle = angle;
+            bool hit = false;
+            foreach (SpringBoneInternalCollider collider in colliders)
+            {
+                float radius = hitRadius + collider.radius;
+                Vector3 center = collider.position - headTransform.position;
+                Vector3 startOffset = headTransform.position + start * boneLength - collider.position;
+                float radiusSquared = radius * radius;
+                float contactTolerance = Mathf.Max(1e-10f, radiusSquared * 1e-5f);
+                if (radius <= 0.0f || startOffset.sqrMagnitude < radiusSquared - contactTolerance)
+                {
+                    continue;
+                }
+
+                // The tail follows a great-circle arc on the sphere of allowed bone positions.
+                float a = Vector3.Dot(center, start);
+                float b = Vector3.Dot(center, tangent);
+                if (startOffset.sqrMagnitude <= radiusSquared + contactTolerance && b > 0.0f)
+                {
+                    firstAngle = 0.0f;
+                    hit = true;
+                    continue;
+                }
+
+                float amplitude = Mathf.Sqrt(a * a + b * b);
+                float boundary = (boneLength * boneLength + center.sqrMagnitude - radius * radius) / (2.0f * boneLength);
+                if (amplitude <= 0.0f || boundary >= amplitude || boundary < -amplitude)
+                {
+                    continue;
+                }
+
+                float entryAngle = Mathf.Atan2(b, a) - Mathf.Acos(Mathf.Clamp(boundary / amplitude, -1.0f, 1.0f));
+                if (entryAngle < -1e-6f)
+                {
+                    entryAngle += 2.0f * Mathf.PI;
+                }
+                entryAngle = Mathf.Max(0.0f, entryAngle);
+                if (entryAngle <= firstAngle)
+                {
+                    firstAngle = entryAngle;
+                    hit = true;
+                }
+            }
+
+            if (hit)
+            {
+                tailPosition = headTransform.position + boneLength * (start * Mathf.Cos(firstAngle) + tangent * Mathf.Sin(firstAngle));
+            }
+
+            return hit;
         }
 
         /// <summary>
@@ -108,26 +190,81 @@ namespace VgoSpringBone
         /// <returns></returns>
         private bool DetectCollision(ref Vector3 nextTailPosition)
         {
-            foreach (SpringBoneInternalCollider collider in colliders)
+            const int maxPasses = 8;
+            bool isHit = false;
+
+            // Later corrections can push the tail back into an earlier collider.
+            for (int pass = 0; pass < maxPasses; pass++)
             {
-                float r = hitRadius + collider.radius;
-                float sqrRadius = r * r;
-                Vector3 ab = nextTailPosition - collider.position;
-                float sqrMagnitude = Vector3.SqrMagnitude(ab);
+                bool positionChanged = false;
 
-                if (sqrMagnitude <= sqrRadius)
+                foreach (SpringBoneInternalCollider collider in colliders)
                 {
-                    // Colliderの半径方向に押し出す
-                    Vector3 posFromCollider = collider.position + ab.normalized * r;
+                    float r = hitRadius + collider.radius;
+                    float sqrRadius = r * r;
+                    Vector3 ab = nextTailPosition - collider.position;
+                    float sqrMagnitude = Vector3.SqrMagnitude(ab);
 
-                    // 長さをboneLengthに強制
-                    nextTailPosition = headTransform.position + (posFromCollider - headTransform.position).normalized * boneLength;
+                    if (sqrMagnitude <= sqrRadius)
+                    {
+                        isHit = true;
+                        if (sqrMagnitude < sqrRadius)
+                        {
+                            Vector3 previousPosition = nextTailPosition;
+                            ResolveCollision(ref nextTailPosition, collider.position, r);
+                            positionChanged |= (nextTailPosition - previousPosition).sqrMagnitude > 0.0f;
+                        }
+                    }
+                }
 
-                    return true;
+                if (!positionChanged)
+                {
+                    break;
                 }
             }
 
-            return false;
+            return isHit;
+        }
+
+        private void ResolveCollision(ref Vector3 tailPosition, Vector3 colliderPosition, float radius)
+        {
+            Vector3 headToCollider = colliderPosition - headTransform.position;
+
+            float distance = headToCollider.magnitude;
+
+            if (boneLength <= 0.0f || distance <= 0.0f)
+            {
+                return;
+            }
+
+            Vector3 axis = headToCollider / distance;
+
+            if (radius >= distance + boneLength)
+            {
+                // No point on the bone-length sphere is outside the collider.
+                tailPosition = headTransform.position - axis * boneLength;
+                return;
+            }
+
+            // Intersect the bone-length sphere with the expanded collider sphere.
+            float cosAngle = Mathf.Clamp(
+                (boneLength * boneLength + distance * distance - radius * radius) / (2.0f * boneLength * distance),
+                -1.0f, 1.0f);
+
+            Vector3 direction = (tailPosition - headTransform.position) / boneLength;
+
+            Vector3 tangent = direction - axis * Vector3.Dot(direction, axis);
+
+            if (tangent.sqrMagnitude < 1e-10f)
+            {
+                tangent = Vector3.Cross(axis, Mathf.Abs(axis.x) < 0.9f ? Vector3.right : Vector3.up);
+            }
+
+            tangent.Normalize();
+
+            float sinAngle = Mathf.Sqrt(Mathf.Max(0.0f, 1.0f - cosAngle * cosAngle));
+
+            tailPosition = headTransform.position + boneLength * (axis * cosAngle + tangent * sinAngle);
         }
 
         /// <summary>
